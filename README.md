@@ -1,101 +1,77 @@
 # Booking Agent — PoC
 
-On-device LLM proof-of-concept for a booking agent. Validates whether a 7B-class model on iPhone 15 Pro is fast and accurate enough for the three core agent subtasks (intent parsing, message composition, reply classification) in Russian.
+Booking-агент с LLM-движком в облаке (Groq Cloud). Тестирует на iPhone что pipeline parse → compose → classify работает достаточно качественно для бронирования столов / комп-клубов / караоке через WhatsApp/Telegram.
 
-## What this PoC measures
+## История архитектуры
 
-For each of three tasks:
+| Итерация | Где живёт LLM | Размер app | Качество русского | Статус |
+|---|---|---|---|---|
+| v0.1 | Qwen 3.5-2B на iPhone (llamadart) | 2 GB ❌ | ниже бара (грамматические ошибки в Compose) | архив, `poc/qwen-3.5-and-batch-harness` |
+| **v0.2** (current) | Groq Cloud (Llama 3.3 70B) | 50 MB | ожидаем хорошее | `poc/groq-cloud-inference` |
 
-- **TTFT** — time to first token (responsiveness)
-- **Total time** — full generation time
-- **Chars/sec** — sustained throughput
-- **Output text** — for manual quality assessment
+## Запуск
 
-Tasks:
-
-1. `parseIntent` — Russian booking request → JSON with venue/date/time/party_size/district
-2. `composeMessage` — booking parameters → polite WhatsApp-style message in Russian
-3. `classifyReply` — establishment reply → one of `confirmed | declined | needs_info | ambiguous`
-
-## What this PoC does NOT do
-
-No real Telegram/WhatsApp/2GIS integration, no UI polish, no booking state machine, no Android testing. The single question this answers: *does the on-device model work fast and well enough on iPhone 15 Pro to justify building the rest?*
-
-## Stack
-
-- **Flutter 3.41.8** (Dart 3.10.7+)
-- **llamadart 0.6.10** — llama.cpp via Flutter, Metal GPU on iOS, GGUF models
-- Native lib is fetched automatically on first build via Dart `native_assets` hook (no CocoaPods entry for llamadart)
-
-## Requirements
-
-- iPhone 15 Pro (or newer Apple Silicon device with 8 GB+ RAM)
-- macOS with **Xcode 26.1+ and the matching iOS Simulator runtime installed**
-  (Xcode → Settings → Components → install iOS 26.1)
-- Apple Developer account (free Personal Team is fine for dev)
-
-## Model file
-
-Download a Qwen 2.5 7B Instruct GGUF (Q4_K_M quantization, ~4.4 GB) from Hugging Face. Recommended:
-
-- `Qwen/Qwen2.5-7B-Instruct-GGUF` → `qwen2.5-7b-instruct-q4_k_m.gguf`
-
-Save it somewhere accessible from your iPhone — e.g. AirDrop or iCloud Drive into the Files app.
-
-For weaker devices or fallback comparison, also try:
-
-- `Qwen/Qwen2.5-3B-Instruct-GGUF` (~2 GB)
-
-## First run on iPhone
+Получи API key на https://console.groq.com/ (бесплатный тариф достаточен — 30 RPM, 14400 RPD).
 
 ```bash
-# 1. Install Dart deps
 flutter pub get
 
-# 2. Build & run on connected iPhone (USB, with Developer Mode on)
-flutter run --release
+# Profile-режим даёт настоящие тайминги Dart-кода (Debug добавляет 2-3× оверхед).
+flutter run --profile --dart-define=GROQ_API_KEY=gsk_your_key_here
 ```
 
-Use `--release` because debug-mode Dart is much slower. The first build downloads the llamadart native lib (~50–200 MB) — subsequent builds are instant.
+⚠️ **Никогда не коммить ключ в git и не оставляй его в IDE-конфигах которые синкаются.** `.gitignore` уже исключает типичные места хранения; ключ передаётся только через `--dart-define` в момент запуска.
 
-If you hit a code-signing prompt, open `ios/Runner.xcworkspace` in Xcode, select the **Runner** target → **Signing & Capabilities** → set your Team. Build once from Xcode to provision the device, then `flutter run --release` after.
+## Что измеряет PoC
 
-## Using the app
+Три задачи агентского цикла:
 
-1. Tap **«Выбрать GGUF»**, pick the downloaded `.gguf` file in the Files picker.
-2. Wait for the status indicator to turn green (model load takes 5–30 s — the first time it may copy the file into the app sandbox).
-3. Press a sample button to load a typical input, then tap **1. Parse / 2. Compose / 3. Classify**.
-4. Read metrics + output. Run each task several times — first run includes warmup, subsequent runs are faster.
+1. `parseIntent` — Russian booking request → JSON (venue/date/time/party_size/district/city)
+2. `composeMessage` — параметры → вежливое сообщение для WhatsApp/Telegram
+3. `classifyReply` — ответ заведения → enum (`confirmed | declined | needs_info | ambiguous`)
 
-## Go / no-go thresholds for v1
+Каждая задача — 10 тест-кейсов с разнообразием (slang, abbreviations, fuzzy phrasing, edge cases).
 
-| Metric | Acceptable | Stretch |
-|---|---|---|
-| TTFT | < 1500 ms | < 800 ms |
-| chars/sec | > 30 | > 60 |
-| Russian output quality | mostly fluent | natural |
-| `parseIntent` JSON validity (10 runs) | 9/10 | 10/10 |
-| `classifyReply` correctness (10 runs) | 9/10 | 10/10 |
+В UI: тап **«Прогнать N»** → батч прогоняет все кейсы, считает агрегаты (TTFT median/avg, throughput, JSON validity, expected match, CJK leaks). Тап **«Копировать»** на сводке → отчёт в буфер обмена для шеринга.
 
-If we hit "Acceptable" across the board on iPhone 15 Pro with the 7B model, the architecture is viable and we move on to v1.
+## Пороги go/no-go для v1
 
-If 7B is too slow or RAM-tight, fall back to Qwen 2.5 3B and re-measure.
+| Метрика | Цель |
+|---|---|
+| TTFT median | <500 ms (Groq должен дать) |
+| `parseIntent` JSON validity | 10/10 |
+| `parseIntent` expected match | 9-10/10 |
+| `composeMessage` качество русского | связное, без грамматических ошибок |
+| `classifyReply` корректность | 9-10/10 |
+| CJK leaks | 0 |
+
+## Стек
+
+- **Flutter 3.41+** (Dart 3.10.7+)
+- **Groq Cloud API** (OpenAI-compatible chat completions, SSE streaming)
+- **Llama 3.3 70B** по умолчанию (можно подменить в `LlmService.defaultModel`)
+- **HTTP**: `package:http` (без бэкенда между app и Groq — для PoC)
 
 ## Project layout
 
 ```
 lib/
-  main.dart        — UI: model picker, input, three task buttons, metrics
-  llm_service.dart — llamadart engine wrapper + timing
-  prompts.dart     — three system prompts + sample inputs
-ios/Runner/Runner.entitlements
-                   — extended virtual addressing + increased memory limit
-                     (required to load 4 GB+ models on iOS)
+  main.dart        — UI: backend status, task selector, sample dropdown,
+                     batch runner, copyable report
+  llm_service.dart — Groq HTTP streaming client + run timing
+  prompts.dart     — three system prompts + 30 task cases
+ios/Runner/Info.plist
+                   — minimal, NSAllowsArbitraryLoads=false (Groq is HTTPS)
+android/app/src/main/AndroidManifest.xml
+                   — INTERNET permission
 ```
 
-## Known limitations of this PoC
+## Будущая работа (v1)
 
-- **iOS-focused.** Android build is configured (minSdk 28) but performance untested.
-- **No tool-calling grammar yet** — relies on prompt engineering for structured output. v1 will add `GenerationParams.grammar` for guaranteed JSON.
-- **First-run model copy** — `file_picker` on iOS may copy the GGUF into the app sandbox on first selection (~4 GB write, takes a minute). Subsequent loads are fast.
-- **Battery / thermals** not yet measured under sustained use.
+- Перевести вызовы Groq на свой минимальный бэкенд (5€/мес VPS) чтобы скрыть API key и добавить per-user rate limits
+- Интеграция с 2GIS Places API для поиска заведений
+- Telegram-бот как канал коммуникации с заведениями
+- Booking state machine: что делать на каждый ответ агента (confirmed/declined/needs_info/ambiguous)
+- Реальный UX flow: пользовательский preview сообщения перед отправкой, подтверждение брони
+
+См. также `MEMORY.md` в `~/.claude/projects/.../memory/` для контекстных решений по проекту.

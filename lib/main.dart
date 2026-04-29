@@ -1,10 +1,7 @@
 import 'dart:convert';
-import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'llm_service.dart';
 import 'prompts.dart';
@@ -27,9 +24,7 @@ class BookingAgentApp extends StatelessWidget {
   }
 }
 
-const _modelPathPrefKey = 'modelPath';
-
-enum _Status { noModel, loadingModel, ready, generating, error }
+enum _Status { notConfigured, ready, generating, error }
 
 enum Task { parse, compose, classify }
 
@@ -62,27 +57,24 @@ class _HomePageState extends State<HomePage> {
   final _inputCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
 
-  _Status _status = _Status.noModel;
-  String? _modelPath;
-  String? _modelError;
+  _Status _status = _Status.notConfigured;
 
   Task _task = Task.parse;
   int _caseIndex = 0;
 
-  // Single-run state
   String _output = '';
   RunResult? _lastResult;
 
-  // Batch-run state
   bool _isBatch = false;
   int _batchProgress = 0;
   List<BatchEntry> _batch = [];
+  String? _lastError;
 
   @override
   void initState() {
     super.initState();
     _syncInputFromCase();
-    _restoreModelPath();
+    _status = _llm.isConfigured ? _Status.ready : _Status.notConfigured;
   }
 
   @override
@@ -91,49 +83,6 @@ class _HomePageState extends State<HomePage> {
     _scrollCtrl.dispose();
     _llm.dispose();
     super.dispose();
-  }
-
-  // ── model handling ───────────────────────────────────────────────────────
-
-  Future<void> _restoreModelPath() async {
-    final prefs = await SharedPreferences.getInstance();
-    final saved = prefs.getString(_modelPathPrefKey);
-    if (saved != null && await File(saved).exists()) {
-      setState(() => _modelPath = saved);
-      await _loadModel(saved);
-    }
-  }
-
-  Future<void> _pickModel() async {
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.any,
-      allowMultiple: false,
-      withData: false,
-    );
-    final path = picked?.files.single.path;
-    if (path == null) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_modelPathPrefKey, path);
-    setState(() => _modelPath = path);
-    await _loadModel(path);
-  }
-
-  Future<void> _loadModel(String path) async {
-    setState(() {
-      _status = _Status.loadingModel;
-      _modelError = null;
-    });
-    try {
-      await _llm.loadModel(path);
-      if (!mounted) return;
-      setState(() => _status = _Status.ready);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _status = _Status.error;
-        _modelError = '$e';
-      });
-    }
   }
 
   // ── task / sample selection ──────────────────────────────────────────────
@@ -173,6 +122,7 @@ class _HomePageState extends State<HomePage> {
       _isBatch = false;
       _output = '';
       _lastResult = null;
+      _lastError = null;
     });
     try {
       final input = _inputCtrl.text;
@@ -194,6 +144,7 @@ class _HomePageState extends State<HomePage> {
       if (!mounted) return;
       setState(() {
         _output = 'Ошибка: $e';
+        _lastError = '$e';
         _status = _Status.ready;
       });
       _log('ERROR (${_task.label}): $e');
@@ -211,9 +162,13 @@ class _HomePageState extends State<HomePage> {
       _batchProgress = 0;
       _output = '';
       _lastResult = null;
+      _lastError = null;
     });
     _log(
-        '\n═══════════════════════════════════════════\nBATCH: ${_task.label} · ${cases.length} cases\n═══════════════════════════════════════════');
+        '\n═══════════════════════════════════════════\n'
+        'BATCH: ${_task.label} · ${cases.length} cases\n'
+        'model: ${_llm.model}\n'
+        '═══════════════════════════════════════════');
     try {
       for (var i = 0; i < cases.length; i++) {
         if (!mounted) return;
@@ -222,6 +177,7 @@ class _HomePageState extends State<HomePage> {
           _output = 'Прогон ${i + 1}/${cases.length}: ${cases[i].label}\n'
               '«${cases[i].input}»';
         });
+        await Future<void>.delayed(const Duration(milliseconds: 50));
         final r = await _llm.run(
           system: _task.system,
           user: cases[i].input,
@@ -232,6 +188,7 @@ class _HomePageState extends State<HomePage> {
           _batch = [..._batch, BatchEntry(taskCase: cases[i], result: r)];
         });
         _logBatchEntry(i + 1, cases.length, cases[i], r);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
       }
       if (!mounted) return;
       setState(() => _status = _Status.ready);
@@ -240,31 +197,68 @@ class _HomePageState extends State<HomePage> {
       if (!mounted) return;
       setState(() {
         _output = 'Ошибка пакета: $e';
+        _lastError = '$e';
         _status = _Status.ready;
       });
       _log('ERROR (batch): $e');
     }
   }
 
+  // ── validation helpers ───────────────────────────────────────────────────
+
+  static final _cjkRegex = RegExp(
+    r'[぀-ヿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]',
+  );
+
+  int _cjkCount(String s) => _cjkRegex.allMatches(s).length;
+
+  static final _jsonFenceRegex = RegExp(
+    r'^```(?:json|JSON)?\s*([\s\S]*?)\s*```$',
+  );
+
+  bool _isValidJson(String s) {
+    try {
+      var trimmed = s.trim();
+      final m = _jsonFenceRegex.firstMatch(trimmed);
+      if (m != null) trimmed = m.group(1)!.trim();
+      final v = jsonDecode(trimmed);
+      return v is Map;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool _matchesExpected(TaskCase c, String output) {
+    if (c.expected != null) {
+      return output.toLowerCase().trim().contains(c.expected!.toLowerCase());
+    }
+    if (c.mustContain != null) {
+      final lower = output.toLowerCase();
+      return c.mustContain!.every((s) => lower.contains(s.toLowerCase()));
+    }
+    return true;
+  }
+
   // ── logging / report ─────────────────────────────────────────────────────
 
-  void _log(String s) {
-    // debugPrint chunks long lines so iOS/Android log buffers don't truncate.
-    debugPrint(s);
-  }
+  void _log(String s) => debugPrint(s);
 
   void _logSingle({required String input, required RunResult result}) {
     final cjk = _cjkCount(result.text);
     final json = _task == Task.parse ? _isValidJson(result.text) : null;
-    _log('\n--- SINGLE: ${_task.label} ---');
+    _log('\n--- SINGLE: ${_task.label} (${_llm.model}) ---');
     _log('input:  «$input»');
     _log('output: ${result.text}');
+    if (result.hadThinking) {
+      _log('raw (with thinking): ${result.rawText}');
+    }
     _log('metrics: TTFT=${result.ttft.inMilliseconds}ms · '
         'total=${result.total.inMilliseconds}ms · '
         'chars=${result.chars} · '
         '${result.charsPerSec.toStringAsFixed(1)} ch/s · '
         'CJK=$cjk'
-        '${json == null ? "" : " · JSON=${json ? "✓" : "✗"}"}');
+        '${json == null ? "" : " · JSON=${json ? "✓" : "✗"}"}'
+        '${result.hadThinking ? " · 🧠thinking" : ""}');
   }
 
   void _logBatchEntry(int i, int n, TaskCase c, RunResult r) {
@@ -280,13 +274,13 @@ class _HomePageState extends State<HomePage> {
         '${r.charsPerSec.toStringAsFixed(1)} ch/s · '
         'CJK=$cjk · '
         '${json == null ? "" : "JSON=${json ? "✓" : "✗"} · "}'
-        'expected=${ok ? "✓" : "✗"}');
+        'expected=${ok ? "✓" : "✗"}'
+        '${r.hadThinking ? " · 🧠thinking" : ""}');
   }
 
   void _logBatchSummary() {
     if (_batch.isEmpty) return;
-    final report = _buildReport();
-    _log('\n$report');
+    _log('\n${_buildReport()}');
   }
 
   String _buildReport() {
@@ -305,6 +299,7 @@ class _HomePageState extends State<HomePage> {
         _batch.map((e) => e.result.charsPerSec).reduce((a, b) => a + b) / n;
     final cjkSum =
         _batch.fold<int>(0, (s, e) => s + _cjkCount(e.result.text));
+    final thinkingCount = _batch.where((e) => e.result.hadThinking).length;
     final isParse = _task == Task.parse;
     int passed = 0;
     int jsonValid = 0;
@@ -316,6 +311,7 @@ class _HomePageState extends State<HomePage> {
     final buf = StringBuffer();
     buf.writeln('═══════════════════════════════════════════');
     buf.writeln('SUMMARY: ${_task.label} · $n cases');
+    buf.writeln('model: ${_llm.model}');
     buf.writeln('═══════════════════════════════════════════');
     buf.writeln(
         'TTFT  avg=${ttftAvg}ms  median=${ttftMed}ms  min=${ttftMin}ms  max=${ttftMax}ms');
@@ -324,6 +320,9 @@ class _HomePageState extends State<HomePage> {
     if (isParse) buf.writeln('JSON valid:     $jsonValid/$n');
     buf.writeln('Expected match: $passed/$n');
     buf.writeln('CJK leaks:      $cjkSum');
+    if (thinkingCount > 0) {
+      buf.writeln('🧠 Thinking emitted in $thinkingCount/$n runs');
+    }
     buf.writeln('───────────────────────────────────────────');
     for (var i = 0; i < _batch.length; i++) {
       final e = _batch[i];
@@ -337,7 +336,8 @@ class _HomePageState extends State<HomePage> {
           '${e.result.charsPerSec.toStringAsFixed(0)}ch/s · '
           'CJK=$cjk'
           '${json == null ? "" : " · JSON=${json ? "✓" : "✗"}"} · '
-          'exp=${ok ? "✓" : "✗"}');
+          'exp=${ok ? "✓" : "✗"}'
+          '${e.result.hadThinking ? " · 🧠" : ""}');
       buf.writeln('   in:  «${e.taskCase.input}»');
       buf.writeln('   out: ${e.result.text.replaceAll("\n", " ")}');
     }
@@ -358,34 +358,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  // ── validation helpers ───────────────────────────────────────────────────
-
-  static final _cjkRegex = RegExp(
-    r'[぀-ヿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]',
-  );
-
-  int _cjkCount(String s) => _cjkRegex.allMatches(s).length;
-
-  bool _isValidJson(String s) {
-    try {
-      final v = jsonDecode(s.trim());
-      return v is Map;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  bool _matchesExpected(TaskCase c, String output) {
-    if (c.expected != null) {
-      return output.toLowerCase().trim().contains(c.expected!.toLowerCase());
-    }
-    if (c.mustContain != null) {
-      final lower = output.toLowerCase();
-      return c.mustContain!.every((s) => lower.contains(s.toLowerCase()));
-    }
-    return true;
-  }
-
   // ── UI ───────────────────────────────────────────────────────────────────
 
   @override
@@ -402,7 +374,7 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _buildModelStatus(),
+                _buildBackendStatus(),
                 const SizedBox(height: 8),
                 _buildTaskSelector(),
                 const SizedBox(height: 8),
@@ -421,17 +393,14 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildModelStatus() {
-    final pathLabel =
-        _modelPath == null ? 'Модель не выбрана' : _modelPath!.split('/').last;
+  Widget _buildBackendStatus() {
     final (label, color) = switch (_status) {
-      _Status.noModel => ('нет модели', Colors.grey),
-      _Status.loadingModel => ('грузится…', Colors.amber),
-      _Status.ready => ('готово', Colors.green),
+      _Status.notConfigured => ('GROQ_API_KEY не задан', Colors.red),
+      _Status.ready => ('готово · ${_llm.model}', Colors.green),
       _Status.generating => (
           _isBatch
               ? 'батч $_batchProgress/${_task.cases.length}…'
-              : 'генерация…',
+              : 'запрос…',
           Colors.blue,
         ),
       _Status.error => ('ошибка', Colors.red),
@@ -445,27 +414,40 @@ class _HomePageState extends State<HomePage> {
           children: [
             Row(
               children: [
-                Icon(Icons.circle, size: 10, color: color),
+                Icon(Icons.cloud, size: 14, color: color),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: Text(pathLabel,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w500, fontSize: 13)),
-                ),
-                TextButton.icon(
-                  onPressed:
-                      _status == _Status.generating ? null : _pickModel,
-                  icon: const Icon(Icons.folder_open, size: 16),
-                  label: const Text('GGUF'),
+                  child: Text(
+                    'Backend: Groq Cloud',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w500, fontSize: 13),
+                  ),
                 ),
               ],
             ),
-            Text('Статус: $label',
-                style: TextStyle(color: color, fontSize: 11)),
-            if (_modelError != null)
-              Text(_modelError!,
-                  style: const TextStyle(color: Colors.red, fontSize: 11)),
+            Text(label,
+                style: TextStyle(
+                    color: color, fontSize: 11, fontFamily: 'monospace')),
+            if (_status == _Status.notConfigured)
+              const Padding(
+                padding: EdgeInsets.only(top: 4),
+                child: Text(
+                  'Запусти приложение через:\n'
+                  'flutter run --profile --dart-define=GROQ_API_KEY=gsk_…',
+                  style: TextStyle(fontSize: 10, color: Colors.black54),
+                ),
+              ),
+            if (_lastError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  _lastError!,
+                  style:
+                      const TextStyle(color: Colors.red, fontSize: 10),
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
           ],
         ),
       ),
@@ -475,8 +457,7 @@ class _HomePageState extends State<HomePage> {
   Widget _buildTaskSelector() {
     return SegmentedButton<Task>(
       segments: Task.values
-          .map((t) =>
-              ButtonSegment<Task>(value: t, label: Text(t.label)))
+          .map((t) => ButtonSegment<Task>(value: t, label: Text(t.label)))
           .toList(),
       selected: {_task},
       onSelectionChanged: (s) => _setTask(s.first),
