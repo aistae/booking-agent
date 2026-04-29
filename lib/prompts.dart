@@ -6,7 +6,15 @@ const String _ruOnlyGuard =
 
 const String parseIntentSystem = '''Ты извлекаешь параметры бронирования из запроса на русском.
 $_ruOnlyGuard
-Верни ТОЛЬКО валидный JSON без пояснений и без ```. Схема:
+
+ВАЖНО про формат вывода:
+- Верни ТОЛЬКО сырой JSON-объект, начиная с { и заканчивая }.
+- НЕ оборачивай в markdown-блок, никаких ```json и ``` в выводе.
+- Если значение неизвестно — используй ЗНАЧЕНИЕ null (без кавычек), а не строку "null".
+- party_size — целое число; если не указано вообще, ставь 0 (а не null).
+- venue_type выбирай по смыслу запроса: «посидеть», «выпить», «поужинать» = restaurant, «попить кофе» = cafe, «попеть» = karaoke, «поиграть в PS/комп» = computer_club. «Посидеть с друзьями» — обычно restaurant.
+
+Схема:
 {
   "venue_type": "restaurant" | "cafe" | "computer_club" | "karaoke" | "other",
   "date": "YYYY-MM-DD" или "today" или "tomorrow",
@@ -78,46 +86,61 @@ class TaskCase {
   });
 }
 
+// For parseCases [mustContain] checks STRING fields (venue_type, time, date,
+// district, city) — these are quoted in JSON and reliable to substring-match.
+// Numeric fields like party_size aren't checked here (JSON renders numbers
+// without quotes, making substring matching unreliable); inspect them in
+// the per-case report.
 const List<TaskCase> parseCases = [
   TaskCase(
     label: 'classic',
     input: 'забронируй стол на 4 завтра в 19:00 в Бостандыке',
+    mustContain: ['restaurant', '19:00', 'Бостандык', 'tomorrow'],
   ),
   TaskCase(
     label: 'casual comp club',
     input: 'комп клуб на двоих сегодня в 8 вечера',
+    mustContain: ['computer_club', '20:00', 'today'],
   ),
   TaskCase(
     label: 'karaoke complex',
     input: 'караоке на компанию из 6 человек в субботу к 21:30, центр Алматы',
+    mustContain: ['karaoke', '21:30', 'Алматы'],
   ),
   TaskCase(
     label: 'vague time',
     input: 'хочу в кафе сегодня вечером, нас двое',
+    mustContain: ['cafe', 'today'],
   ),
   TaskCase(
     label: 'solo + district',
     input: 'стол на одного в 14:30 в ресторане Медеуского района',
+    mustContain: ['restaurant', '14:30', 'Медеу'],
   ),
   TaskCase(
-    label: 'slang',
+    label: 'slang restaurant',
     input: 'посидеть с пацанами в субботу вечером, нас 5, район Самал',
+    mustContain: ['restaurant', 'Самал'],
   ),
   TaskCase(
     label: 'abbreviation + city',
     input: 'комп. клуб PS5 на 1 час сегодня в 22, Астана',
+    mustContain: ['computer_club', '22:00', 'Астана', 'today'],
   ),
   TaskCase(
     label: 'birthday formal',
     input: 'забронируй ужин для двоих на день рождения 30 апреля в 20:00',
+    mustContain: ['restaurant', '20:00', '04-30'],
   ),
   TaskCase(
-    label: 'fuzzy size',
+    label: 'fuzzy size karaoke',
     input: 'хочу попеть караоке завтра, маленькая компания человек 4-5',
+    mustContain: ['karaoke', 'tomorrow'],
   ),
   TaskCase(
     label: 'partial info',
     input: 'кафе работает до скольки? хочу зайти с другом в 22',
+    mustContain: ['cafe', '22:00', 'today'],
   ),
 ];
 
