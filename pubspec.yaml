@@ -11,13 +11,10 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.8
 
-  # On-device LLM inference (llama.cpp, Metal on iOS, GGUF models, tool calling)
-  llamadart: ^0.6.10
+  # HTTP client for Groq Cloud chat-completions API (streaming SSE).
+  http: ^1.2.2
 
-  # Get app Documents directory to scan for GGUF files
-  path_provider: ^2.1.5
-
-  # Persist selected model path between launches
+  # Persist app preferences (model selection, etc.) between launches.
   shared_preferences: ^2.3.3
 
 dev_dependencies:

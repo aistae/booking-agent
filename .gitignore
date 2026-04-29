@@ -43,3 +43,12 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Secrets — never commit API keys
+.env
+.env.local
+*.secret
+secrets/
+# IDE launch configs sometimes hold dart-defines with keys — review before sharing
+.run/
+.vscode/launch.json

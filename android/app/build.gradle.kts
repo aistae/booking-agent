@@ -22,7 +22,8 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.bookingagent.booking_agent"
-        minSdk = 28
+        // Cloud-only inference, no native ML lib constraints — minSdk back to Flutter default.
+        minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
