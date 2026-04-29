@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'llm_service.dart';
@@ -104,18 +104,70 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// Scans the app's Documents directory for *.gguf files and lets the user
+  /// pick one. The user puts files there via Files app («On My iPhone →
+  /// Booking Agent») or via Xcode's Devices window.
   Future<void> _pickModel() async {
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.any,
-      allowMultiple: false,
-      withData: false,
+    final docs = await getApplicationDocumentsDirectory();
+    final files = docs
+        .listSync(recursive: false)
+        .whereType<File>()
+        .where((f) => f.path.toLowerCase().endsWith('.gguf'))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+
+    if (!mounted) return;
+
+    if (files.isEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('GGUF-файлов не найдено'),
+          content: Text(
+            'Положи GGUF в папку Documents этого приложения:\n\n'
+            '• Files app → On My iPhone → Booking Agent → drop туда\n'
+            '• Или Xcode → Window → Devices → Booking Agent → Documents\n\n'
+            'Папка: ${docs.path}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Выбери модель'),
+        children: files.map((f) {
+          final name = f.path.split('/').last;
+          final sizeMb = (f.lengthSync() / (1024 * 1024)).toStringAsFixed(0);
+          return SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, f.path),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(name, style: const TextStyle(fontWeight: FontWeight.w500)),
+                Text('$sizeMb MB',
+                    style: const TextStyle(
+                        fontSize: 11, color: Colors.black54)),
+              ],
+            ),
+          );
+        }).toList(),
+      ),
     );
-    final path = picked?.files.single.path;
-    if (path == null) return;
+
+    if (picked == null) return;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_modelPathPrefKey, path);
-    setState(() => _modelPath = path);
-    await _loadModel(path);
+    await prefs.setString(_modelPathPrefKey, picked);
+    setState(() => _modelPath = picked);
+    await _loadModel(picked);
   }
 
   Future<void> _loadModel(String path) async {
@@ -259,12 +311,16 @@ class _HomePageState extends State<HomePage> {
     _log('\n--- SINGLE: ${_task.label} ---');
     _log('input:  «$input»');
     _log('output: ${result.text}');
+    if (result.hadThinking) {
+      _log('raw (with thinking): ${result.rawText}');
+    }
     _log('metrics: TTFT=${result.ttft.inMilliseconds}ms · '
         'total=${result.total.inMilliseconds}ms · '
         'chars=${result.chars} · '
         '${result.charsPerSec.toStringAsFixed(1)} ch/s · '
         'CJK=$cjk'
-        '${json == null ? "" : " · JSON=${json ? "✓" : "✗"}"}');
+        '${json == null ? "" : " · JSON=${json ? "✓" : "✗"}"}'
+        '${result.hadThinking ? " · 🧠thinking" : ""}');
   }
 
   void _logBatchEntry(int i, int n, TaskCase c, RunResult r) {
@@ -280,7 +336,8 @@ class _HomePageState extends State<HomePage> {
         '${r.charsPerSec.toStringAsFixed(1)} ch/s · '
         'CJK=$cjk · '
         '${json == null ? "" : "JSON=${json ? "✓" : "✗"} · "}'
-        'expected=${ok ? "✓" : "✗"}');
+        'expected=${ok ? "✓" : "✗"}'
+        '${r.hadThinking ? " · 🧠thinking" : ""}');
   }
 
   void _logBatchSummary() {
@@ -305,6 +362,8 @@ class _HomePageState extends State<HomePage> {
         _batch.map((e) => e.result.charsPerSec).reduce((a, b) => a + b) / n;
     final cjkSum =
         _batch.fold<int>(0, (s, e) => s + _cjkCount(e.result.text));
+    final thinkingCount =
+        _batch.where((e) => e.result.hadThinking).length;
     final isParse = _task == Task.parse;
     int passed = 0;
     int jsonValid = 0;
@@ -324,6 +383,9 @@ class _HomePageState extends State<HomePage> {
     if (isParse) buf.writeln('JSON valid:     $jsonValid/$n');
     buf.writeln('Expected match: $passed/$n');
     buf.writeln('CJK leaks:      $cjkSum');
+    if (thinkingCount > 0) {
+      buf.writeln('🧠 Thinking emitted in $thinkingCount/$n runs');
+    }
     buf.writeln('───────────────────────────────────────────');
     for (var i = 0; i < _batch.length; i++) {
       final e = _batch[i];
@@ -337,7 +399,8 @@ class _HomePageState extends State<HomePage> {
           '${e.result.charsPerSec.toStringAsFixed(0)}ch/s · '
           'CJK=$cjk'
           '${json == null ? "" : " · JSON=${json ? "✓" : "✗"}"} · '
-          'exp=${ok ? "✓" : "✗"}');
+          'exp=${ok ? "✓" : "✗"}'
+          '${e.result.hadThinking ? " · 🧠" : ""}');
       buf.writeln('   in:  «${e.taskCase.input}»');
       buf.writeln('   out: ${e.result.text.replaceAll("\n", " ")}');
     }
