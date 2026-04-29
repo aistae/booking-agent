@@ -2,7 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, MethodChannel, PlatformException;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -28,6 +29,12 @@ class BookingAgentApp extends StatelessWidget {
 }
 
 const _modelPathPrefKey = 'modelPath';
+
+/// Native UIDocumentPickerViewController bridge — lets the user pick a GGUF
+/// from anywhere in iOS Files (iCloud, On My iPhone, AirDrop'd locations,
+/// etc.). The native side copies the picked file into the app's Documents
+/// directory and returns the new path.
+const _pickerChannel = MethodChannel('booking_agent/picker');
 
 enum _Status { noModel, loadingModel, ready, generating, error }
 
@@ -104,31 +111,41 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// Scans the app's Documents directory for *.gguf files and lets the user
-  /// pick one. The user puts files there via Files app («On My iPhone →
-  /// Booking Agent») or via Xcode's Devices window.
-  Future<void> _pickModel() async {
-    final docs = await getApplicationDocumentsDirectory();
-    final files = docs
-        .listSync(recursive: false)
-        .whereType<File>()
-        .where((f) => f.path.toLowerCase().endsWith('.gguf'))
-        .toList()
-      ..sort((a, b) => a.path.compareTo(b.path));
-
-    if (!mounted) return;
-
-    if (files.isEmpty) {
+  /// Opens the native iOS UIDocumentPickerViewController, lets the user pick
+  /// any GGUF file from anywhere in Files (iCloud, On My iPhone, etc.), and
+  /// copies it into the app's Documents directory. Returns the new local path,
+  /// or null if cancelled.
+  Future<String?> _importFromFiles() async {
+    try {
+      final imported =
+          await _pickerChannel.invokeMethod<String>('pickGGUF');
+      if (imported == null) return null;
+      if (!imported.toLowerCase().endsWith('.gguf')) {
+        if (!mounted) return null;
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Это не GGUF файл'),
+            content: Text('Выбран файл: ${imported.split('/').last}\n\n'
+                'Нужен файл с расширением .gguf'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+        return null;
+      }
+      return imported;
+    } on PlatformException catch (e) {
+      if (!mounted) return null;
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('GGUF-файлов не найдено'),
-          content: Text(
-            'Положи GGUF в папку Documents этого приложения:\n\n'
-            '• Files app → On My iPhone → Booking Agent → drop туда\n'
-            '• Или Xcode → Window → Devices → Booking Agent → Documents\n\n'
-            'Папка: ${docs.path}',
-          ),
+          title: const Text('Ошибка импорта'),
+          content: Text('${e.code}: ${e.message}'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
@@ -137,37 +154,160 @@ class _HomePageState extends State<HomePage> {
           ],
         ),
       );
+      return null;
+    }
+  }
+
+  /// Lets the user pick a model. Shows GGUFs already in the app sandbox
+  /// (Documents) and an "Import from Files…" option that opens the native
+  /// iOS document picker.
+  Future<void> _pickModel() async {
+    final docs = await getApplicationDocumentsDirectory();
+    List<FileSystemEntity> all;
+    try {
+      all = docs.listSync(recursive: true, followLinks: false);
+    } catch (e) {
+      all = const [];
+    }
+    final files = all
+        .whereType<File>()
+        .where((f) => f.path.toLowerCase().endsWith('.gguf'))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+
+    if (!mounted) return;
+
+    if (files.isEmpty) {
+      // Show what's actually in the directory — helps diagnose where the file
+      // really landed when the user thinks they put it in the right place.
+      final actualFiles =
+          all.whereType<File>().map((f) => f.path).toList()..sort();
+      final actualDirs = all
+          .whereType<Directory>()
+          .map((d) => '${d.path.split('/').last}/')
+          .toList()
+        ..sort();
+      final report = StringBuffer()
+        ..writeln('Сканирую: ${docs.path}')
+        ..writeln('')
+        ..writeln('Найдено файлов: ${actualFiles.length}, папок: ${actualDirs.length}');
+      if (actualFiles.isEmpty && actualDirs.isEmpty) {
+        report
+          ..writeln('')
+          ..writeln('Папка пустая. Возможные причины:')
+          ..writeln('• Файл лежит в другой папке (не в Booking Agent под On My iPhone)')
+          ..writeln('• Приложение переустановилось и sandbox UUID сменился — файл остался в старом sandbox');
+      } else {
+        report.writeln('');
+        if (actualFiles.isNotEmpty) {
+          report.writeln('Файлы:');
+          for (final p in actualFiles.take(20)) {
+            final name = p.split('/').last;
+            report.writeln('  • $name');
+          }
+        }
+        if (actualDirs.isNotEmpty) {
+          report.writeln('Подпапки:');
+          for (final d in actualDirs) {
+            report.writeln('  • $d');
+          }
+        }
+        report
+          ..writeln('')
+          ..writeln('Ни один файл не оканчивается на .gguf');
+      }
+
+      final shouldImport = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('GGUF-файлов нет в sandbox'),
+          content: SingleChildScrollView(
+            child: Text(
+              report.toString(),
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(
+                    ClipboardData(text: report.toString()));
+                if (ctx.mounted) Navigator.pop(ctx, false);
+              },
+              child: const Text('Скопировать'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Закрыть'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Импорт из Files'),
+            ),
+          ],
+        ),
+      );
+      if (shouldImport == true) {
+        final imported = await _importFromFiles();
+        if (imported != null) await _persistAndLoad(imported);
+      }
       return;
     }
 
+    const importMarker = '__import__';
     final picked = await showDialog<String>(
       context: context,
       builder: (ctx) => SimpleDialog(
         title: const Text('Выбери модель'),
-        children: files.map((f) {
-          final name = f.path.split('/').last;
-          final sizeMb = (f.lengthSync() / (1024 * 1024)).toStringAsFixed(0);
-          return SimpleDialogOption(
-            onPressed: () => Navigator.pop(ctx, f.path),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ...files.map((f) {
+            final name = f.path.split('/').last;
+            final sizeMb =
+                (f.lengthSync() / (1024 * 1024)).toStringAsFixed(0);
+            return SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, f.path),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(name,
+                      style: const TextStyle(fontWeight: FontWeight.w500)),
+                  Text('$sizeMb MB',
+                      style: const TextStyle(
+                          fontSize: 11, color: Colors.black54)),
+                ],
+              ),
+            );
+          }),
+          const Divider(),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, importMarker),
+            child: const Row(
               children: [
-                Text(name, style: const TextStyle(fontWeight: FontWeight.w500)),
-                Text('$sizeMb MB',
-                    style: const TextStyle(
-                        fontSize: 11, color: Colors.black54)),
+                Icon(Icons.add, size: 18),
+                SizedBox(width: 8),
+                Text('Импорт другой модели из Files'),
               ],
             ),
-          );
-        }).toList(),
+          ),
+        ],
       ),
     );
 
     if (picked == null) return;
+    if (picked == importMarker) {
+      final imported = await _importFromFiles();
+      if (imported != null) await _persistAndLoad(imported);
+      return;
+    }
+    await _persistAndLoad(picked);
+  }
+
+  Future<void> _persistAndLoad(String path) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_modelPathPrefKey, picked);
-    setState(() => _modelPath = picked);
-    await _loadModel(picked);
+    await prefs.setString(_modelPathPrefKey, path);
+    if (!mounted) return;
+    setState(() => _modelPath = path);
+    await _loadModel(path);
   }
 
   Future<void> _loadModel(String path) async {
@@ -274,6 +414,10 @@ class _HomePageState extends State<HomePage> {
           _output = 'Прогон ${i + 1}/${cases.length}: ${cases[i].label}\n'
               '«${cases[i].input}»';
         });
+        // Yield to the event loop so the Dart VM service can keep its
+        // heartbeat with flutter-cli alive — without this, long batches
+        // cause "Lost connection to device" mid-run.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
         final r = await _llm.run(
           system: _task.system,
           user: cases[i].input,
@@ -284,6 +428,9 @@ class _HomePageState extends State<HomePage> {
           _batch = [..._batch, BatchEntry(taskCase: cases[i], result: r)];
         });
         _logBatchEntry(i + 1, cases.length, cases[i], r);
+        // Second yield after each run — gives the IO/network event loop
+        // time to flush logs and respond to heartbeats before the next run.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
       }
       if (!mounted) return;
       setState(() => _status = _Status.ready);
@@ -429,9 +576,19 @@ class _HomePageState extends State<HomePage> {
 
   int _cjkCount(String s) => _cjkRegex.allMatches(s).length;
 
+  /// Tolerant JSON validator: strips optional ```json ... ``` markdown fences
+  /// before parsing, so the model gets credit when its JSON-inside-markdown
+  /// is structurally valid.
+  static final _jsonFenceRegex = RegExp(
+    r'^```(?:json|JSON)?\s*([\s\S]*?)\s*```$',
+  );
+
   bool _isValidJson(String s) {
     try {
-      final v = jsonDecode(s.trim());
+      var trimmed = s.trim();
+      final m = _jsonFenceRegex.firstMatch(trimmed);
+      if (m != null) trimmed = m.group(1)!.trim();
+      final v = jsonDecode(trimmed);
       return v is Map;
     } catch (_) {
       return false;

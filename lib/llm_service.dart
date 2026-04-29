@@ -11,10 +11,25 @@ class LlmService {
   /// Harmless for older models (Qwen 2.5) — `/no_think` is just extra text.
   bool noThink = true;
 
+  /// Set to false to fall back to CPU-only inference. Without the paid Apple
+  /// Developer Program entitlement `extended-virtual-addressing`, Metal
+  /// occasionally fails to allocate large buffers, crashing in
+  /// `ggml_backend_metal_buffer_type_shared_alloc_buffer`. CPU is much
+  /// slower but always works. Smaller models (e.g. Qwen 3.5-2B) usually fit
+  /// the unentitled Metal budget — try GPU first, fall back to CPU if it
+  /// crashes.
+  static const bool _useGpu = true;
+
   Future<void> loadModel(String path) async {
     await dispose();
     final engine = LlamaEngine(LlamaBackend());
-    await engine.loadModel(path);
+    await engine.loadModel(
+      path,
+      modelParams: ModelParams(
+        contextSize: 2048,
+        gpuLayers: _useGpu ? ModelParams.maxGpuLayers : 0,
+      ),
+    );
     _engine = engine;
   }
 
